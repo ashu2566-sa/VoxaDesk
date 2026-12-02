@@ -1,7 +1,6 @@
 """LiveKit agent: wires language switching, scope enforcement, logging and tools together."""
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -19,6 +18,7 @@ from livekit.agents import (
 from config.settings import LANGUAGES, Settings
 from src.conversation_manager import ConversationManager
 from src.language_detector import decide_language
+from src.persistence import append_jsonl
 from src.scope_validator import ScopeValidator
 from src.tts_engine import switch_tts_language
 
@@ -74,8 +74,7 @@ class PresaleAgent(Agent):
 
             if result.action == "escalate":
                 # Record that a human follow-up/escalation was requested.
-                self._convo.ctx.entities_extracted["escalation_requested"] = True
-                self._convo.ctx.entities_extracted["escalation_category"] = category
+                self._convo.record_escalation(category)
                 logger.warning("Escalation path triggered for category=%s", category)
 
             # Emergency and complaint categories have dedicated, scenario-configured
@@ -116,10 +115,7 @@ class PresaleAgent(Agent):
             "contact": contact,
         }
         try:
-            self._settings.log_dir.mkdir(parents=True, exist_ok=True)
-            path = self._settings.log_dir / "followups.jsonl"
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            append_jsonl(self._settings.log_dir / "followups.jsonl", record)
         except OSError:
             logger.exception("Could not save follow-up request")
             self._convo.record_error("followup_write_failed")
