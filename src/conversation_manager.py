@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from src.persistence import append_jsonl
+
 logger = logging.getLogger(__name__)
 
 TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -113,8 +115,7 @@ class ConversationManager:
             "content": content,
         }
         try:
-            with self.turn_log.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            append_jsonl(self.turn_log, entry)
         except OSError:
             logger.exception("Could not write conversation log")
 
@@ -147,6 +148,11 @@ class ConversationManager:
                 entities["industry"] = industry
 
     # ----------------------------------------------------------------- analytics
+    def record_escalation(self, category: str) -> None:
+        """Mark that this conversation needs human review; this does not perform a handoff."""
+        self.ctx.entities_extracted["escalation_requested"] = True
+        self.ctx.entities_extracted["escalation_category"] = category
+
     def record_scope_violation(self, category: str, matched: str, text: str, direction: str) -> None:
         """direction: 'input' (user asked out-of-scope) or 'output' (bot reply leaked)."""
         self.scope_violations.append(
