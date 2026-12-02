@@ -26,13 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 class PresaleAgent(Agent):
-    """Presale voice agent.
-
-    Per user turn (see on_user_turn_completed):
-      1. decide the language (explicit request > detection) and switch TTS if needed
-      2. run the scope validator; if out of scope, speak a fixed polite redirect (LLM skipped)
-      3. otherwise tell the LLM which language to use and let it answer
-    """
+    """Presale voice agent with bilingual handling and pre-LLM scope checks."""
 
     def __init__(
         self,
@@ -60,33 +54,42 @@ class PresaleAgent(Agent):
         if not text:
             return
 
-        # 1. Language handling
+        # Language handling: keep the existing conversation context when switching.
         language, reason = decide_language(text, self._convo.current_language)
         if language != self._convo.current_language:
             self._convo.switch_language(language, reason)
             switch_tts_language(self.session.tts, language)
 
-        # 2. Scope enforcement (before the LLM sees anything)
+        # Enforce scope before the LLM sees the caller's request.
         result = self._validator.check(text)
-
         logger.info(
-            "SCOPE CHECK: in_scope=%s, category=%s",
+            "SCOPE CHECK: in_scope=%s, category=%s, action=%s",
             result.in_scope,
             result.category,
-       )
+            result.action,
+        )
         if not result.in_scope:
-            self._convo.record_scope_violation(result.category, result.matched or "", text, "input")
-            reply = self._validator.redirect_message(result.category, language)
-            self.session.say(reply)  # logged through the conversation_item_added handler
-            raise StopResponse()  # skip the LLM for this turn
+            category = result.category or "off_topic"
+            self._convo.record_scope_violation(category, result.matched or "", text, "input")
 
-        # 3. Tell the LLM the language for this turn only (history is preserved by the session)
-         # 3. Pass to OpenRouter
+            if result.action == "escalate":
+                # Record that a human follow-up/escalation was requested.
+                self._convo.ctx.entities_extracted["escalation_requested"] = True
+                self._convo.ctx.entities_extracted["escalation_category"] = category
+                logger.warning("Escalation path triggered for category=%s", category)
+
+            # Emergency and complaint categories have dedicated, scenario-configured
+            # responses. No LLM call is made for any out-of-scope category.
+            reply = self._validator.redirect_message(category, language)
+            self.session.say(reply)
+            raise StopResponse()
+
+        # Add a per-turn language instruction; do not reset chat history.
         name = LANGUAGES[language]["name"]
         note = f"[Runtime note] The caller is speaking {name}. Reply only in {name}."
-
         logger.info("PASSING USER MESSAGE TO OPENROUTER")
         turn_ctx.add_message(role="system", content=note)
+
     @function_tool
     async def schedule_followup(
         self,
@@ -96,7 +99,7 @@ class PresaleAgent(Agent):
         preferred_time: str,
         contact: str,
     ) -> str:
-        """Book a follow-up call or demo with the sales team once the caller has agreed.
+        """Save a follow-up call or demo request after the caller agrees.
 
         Args:
             name: The caller's name.
@@ -113,6 +116,7 @@ class PresaleAgent(Agent):
             "contact": contact,
         }
         try:
+            self._settings.log_dir.mkdir(parents=True, exist_ok=True)
             path = self._settings.log_dir / "followups.jsonl"
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -125,7 +129,7 @@ class PresaleAgent(Agent):
 
 
 def register_session_handlers(session: AgentSession, convo: ConversationManager, validator: ScopeValidator) -> None:
-    """Attach logging, scope auditing and latency tracking to the session."""
+    """Attach conversation logging, output scope auditing and latency tracking."""
     pending = {"eou": 0.0, "ttft": 0.0}
 
     @session.on("conversation_item_added")
@@ -146,17 +150,18 @@ def register_session_handlers(session: AgentSession, convo: ConversationManager,
 
     @session.on("metrics_collected")
     def _on_metrics(ev: Any) -> None:
-        m = ev.metrics
-        kind = getattr(m, "type", "")
+        metrics = ev.metrics
+        kind = getattr(metrics, "type", "")
         if kind == "eou_metrics":
-            pending["eou"] = float(getattr(m, "end_of_utterance_delay", 0.0))
+            pending["eou"] = float(getattr(metrics, "end_of_utterance_delay", 0.0))
         elif kind == "llm_metrics":
-            pending["ttft"] = float(getattr(m, "ttft", 0.0))
+            pending["ttft"] = float(getattr(metrics, "ttft", 0.0))
         elif kind == "tts_metrics":
-            ttfb = float(getattr(m, "ttfb", 0.0))
+            ttfb = float(getattr(metrics, "ttfb", 0.0))
             convo.record_latency((pending["eou"] + pending["ttft"] + ttfb) * 1000)
 
     @session.on("error")
     def _on_error(ev: Any) -> None:
-        logger.error("Session error: %s", getattr(ev, "error", ev))
-        convo.record_error(str(getattr(ev, "error", ev)))
+        error = getattr(ev, "error", ev)
+        logger.error("Session error: %s", error)
+        convo.record_error(str(error))
